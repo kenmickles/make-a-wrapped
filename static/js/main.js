@@ -22,6 +22,8 @@ import { createServiceSelector } from './service-selector.js';
 import { createPeriodSelector, loadPeriodDescriptor } from './period-selector.js';
 import { NavidromeClient } from './navidrome-client.js';
 import { JellyfinClient } from './jellyfin-client.js';
+import { PlexClient } from './plex-client.js';
+import { fetchPlexServers, fetchPlexUser, signInWithPlex } from './plex/auth.js';
 import {
   formatRankedList,
   sanitiseRankedArray,
@@ -95,6 +97,11 @@ const jellyfinFields = document.getElementById('jellyfin-fields');
 const jellyfinServerInput = document.getElementById('jellyfin-server');
 const jellyfinUsernameInput = document.getElementById('jellyfin-username');
 const jellyfinPasswordInput = document.getElementById('jellyfin-password');
+const plexFields = document.getElementById('plex-fields');
+const plexSignInBtn = document.getElementById('plex-signin');
+const plexSignInStatus = document.getElementById('plex-signin-status');
+const plexServerField = document.getElementById('plex-server-field');
+const plexServerSelect = document.getElementById('plex-server');
 const malojaFields = document.getElementById('maloja-fields');
 const malojaServerInput = document.getElementById('maloja-server');
 const customFields = document.getElementById('custom-fields');
@@ -286,13 +293,13 @@ function isNavidromeSelected() {
 }
 
 // services the browser talks to directly, so credentials never reach this server
-const BROWSER_CLIENT_SERVICES = new Set(['navidrome', 'jellyfin']);
+const BROWSER_CLIENT_SERVICES = new Set(['navidrome', 'jellyfin', 'plex']);
 
 function isBrowserClientSelected() {
   return BROWSER_CLIENT_SERVICES.has(getSelectedService());
 }
 
-const SNAPSHOT_BADGE_SERVICES = new Set(['navidrome', 'jellyfin', 'maloja', 'koito', 'rocksky', 'custom']);
+const SNAPSHOT_BADGE_SERVICES = new Set(['navidrome', 'jellyfin', 'plex', 'maloja', 'koito', 'rocksky', 'custom']);
 const SERVER_URL_SERVICES = {
   maloja: { label: 'maloja url', placeholder: 'https://maloja.example.com' },
   koito: { label: 'koito url', placeholder: 'https://koito.example.com' },
@@ -498,6 +505,9 @@ function handleServiceChange(nextValue) {
   if (jellyfinFields) {
     jellyfinFields.hidden = selectedService !== 'jellyfin';
   }
+  if (plexFields) {
+    plexFields.hidden = selectedService !== 'plex';
+  }
   if (malojaFields) {
     malojaFields.hidden = !serverCopy;
   }
@@ -584,6 +594,85 @@ function readJellyfinCredentials() {
     username,
     password: jellyfinPasswordInput.value,
   };
+}
+
+// plex sign in lives outside the stats client so it survives switching services
+const plexSession = {
+  token: null,
+  user: '',
+  servers: [],
+  abort: null,
+};
+
+function setPlexSignInStatus(message, isError = false) {
+  if (!plexSignInStatus) {
+    return;
+  }
+  plexSignInStatus.hidden = !message;
+  plexSignInStatus.textContent = message || '';
+  plexSignInStatus.style.color = isError ? 'var(--error)' : '';
+}
+
+function renderPlexServers() {
+  if (!plexServerSelect || !plexServerField) {
+    return;
+  }
+  plexServerSelect.replaceChildren(...plexSession.servers.map((server) => {
+    const option = document.createElement('option');
+    option.value = server.id;
+    option.textContent = server.owned ? server.name : `${server.name} (shared with you)`;
+    return option;
+  }));
+  plexServerField.hidden = plexSession.servers.length === 0;
+}
+
+async function handlePlexSignIn() {
+  if (plexSession.abort) {
+    plexSession.abort.abort();
+  }
+  const controller = new AbortController();
+  plexSession.abort = controller;
+  // opened before any await so popup blockers see it came from the click
+  const popup = window.open('', 'plex-signin', 'width=600,height=720');
+  setPlexSignInStatus('sign in to plex in the popup. click the button again to start over.');
+  try {
+    const token = await signInWithPlex(popup, { signal: controller.signal });
+    setPlexSignInStatus('finding your plex servers...');
+    const [user, servers] = await Promise.all([fetchPlexUser(token), fetchPlexServers(token)]);
+    plexSession.token = token;
+    plexSession.user = user.name;
+    plexSession.servers = servers;
+    renderPlexServers();
+    if (plexSignInBtn) {
+      plexSignInBtn.textContent = 'switch plex account';
+    }
+    if (servers.length) {
+      setPlexSignInStatus(`signed in as ${user.name}.`);
+    } else {
+      setPlexSignInStatus(`signed in as ${user.name}, but this account has no plex servers.`, true);
+    }
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      return;
+    }
+    console.error(error);
+    setPlexSignInStatus(error.message || "couldn't sign in to plex.", true);
+  } finally {
+    if (plexSession.abort === controller) {
+      plexSession.abort = null;
+    }
+  }
+}
+
+function readPlexSelection() {
+  if (!plexSession.token) {
+    throw new FieldError('sign in with plex first.', plexSignInBtn);
+  }
+  const server = plexSession.servers.find((entry) => entry.id === (plexServerSelect && plexServerSelect.value));
+  if (!server) {
+    throw new FieldError('pick a plex server.', plexServerSelect);
+  }
+  return { server, username: plexSession.user };
 }
 
 const NAVIDROME_METHOD_HINTS = {
@@ -906,6 +995,10 @@ badgeSwatches.forEach((swatch) => {
 
 if (badgeCopyBtn) {
   badgeCopyBtn.addEventListener('click', copyBadgeMarkdown);
+}
+
+if (plexSignInBtn) {
+  plexSignInBtn.addEventListener('click', handlePlexSignIn);
 }
 
 const navidromeMethodSelect = document.getElementById('navidrome-method');
@@ -1234,7 +1327,7 @@ function formatErrorWithGuidance(error, context = '') {
   const lowerMessage = baseMessage.toLowerCase();
   const issueLink = `<a href="${GITHUB_ISSUES_URL}" target="_blank" rel="noopener noreferrer">open an issue on github</a>`;
 
-  if (error.__emptyResult || lowerMessage.includes('navidrome') || lowerMessage.includes('jellyfin') || lowerMessage.includes('maloja') || lowerMessage.includes('koito') || lowerMessage.includes('rocksky')) {
+  if (error.__emptyResult || lowerMessage.includes('navidrome') || lowerMessage.includes('jellyfin') || lowerMessage.includes('plex') || lowerMessage.includes('maloja') || lowerMessage.includes('koito') || lowerMessage.includes('rocksky')) {
     return baseMessage;
   }
 
@@ -1857,9 +1950,19 @@ async function generateWrapped(event) {
 
   let navidromeCredentials = null;
   let jellyfinCredentials = null;
+  let plexSelection = null;
   let malojaServer = null;
   let customData = null;
-  if (selectedService === 'jellyfin') {
+  if (selectedService === 'plex') {
+    try {
+      plexSelection = readPlexSelection();
+      username = plexSelection.username;
+    } catch (credentialError) {
+      setStatus(credentialError.message, 'error');
+      markInvalid(credentialError.field);
+      return;
+    }
+  } else if (selectedService === 'jellyfin') {
     try {
       jellyfinCredentials = readJellyfinCredentials();
       username = jellyfinCredentials.username;
@@ -1919,6 +2022,9 @@ async function generateWrapped(event) {
       jellyfinCredentials.username,
       jellyfinCredentials.password,
     );
+    state.browserStats = null;
+  } else if (selectedService === 'plex') {
+    state.browserClient = new PlexClient(plexSelection.server, plexSelection.username);
     state.browserStats = null;
   }
 
